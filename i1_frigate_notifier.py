@@ -891,12 +891,16 @@ class FrigateNotification(hass.Hass):
         timestamp = event_data["timestamp"].strftime("%H:%M:%S")
         zone_str = ", ".join(event_data["entered_zones"]) if event_data["entered_zones"] else "No zones"
 
+        clip_url = f"{self.ext_domain}/api/frigate/frigate/notifications/{event_id}/clip.mp4"
         # Build notification data
         notification_data = {
             "actions": [
                 {"action": "URI", "title": "Open Camera", "uri": f"homeassistant://navigate/dashboard-kameror/{camera}"},
-                {"action": "URI", "title": "Video", "uri": f"{self.ext_domain}/api/frigate/frigate/notifications/{event_id}/clip.mp4"}
+                {"action": "URI", "title": "Video", "uri": clip_url}
             ],
+            # Tapping the notification body/image opens the clip, not the
+            # default dashboard (owner 2026-11-19).
+            "clickAction": clip_url,
             "channel": f"frigate-{camera}",
             # Same tag => the companion app REPLACES the earlier notification
             # instead of stacking a second one. Keyed per event, so two people
