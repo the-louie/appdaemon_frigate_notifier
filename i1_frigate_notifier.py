@@ -775,7 +775,7 @@ class FrigateNotification(hass.Hass):
         already shown, so an improved alert takes the place of the first rather
         than arriving beside it. That is what makes notifying on `new` bearable:
         the household gets *"person at the front door"* immediately and it
-        becomes *"Anders at the front door"* with a better picture, as one
+        becomes *"Anna at the front door"* with a better picture, as one
         notification that changes.
 
         Only two things count as better, and both are things a person would

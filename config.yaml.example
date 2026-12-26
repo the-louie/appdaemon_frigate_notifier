@@ -173,7 +173,7 @@ frigate_notify:
   #
   # Every notification carries a per-event `tag`, so the companion app REPLACES
   # the earlier one rather than stacking a second. The household gets "person at
-  # the front door" immediately and it becomes "Anders at the front door" with a
+  # the front door" immediately and it becomes "Anna at the front door" with a
   # better picture — one notification that changes.
   #
   # Only two things earn a re-send: a face was recognised, or the detection
