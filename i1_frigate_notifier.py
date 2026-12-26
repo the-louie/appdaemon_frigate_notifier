@@ -48,6 +48,7 @@ import appdaemon.plugins.hass.hassapi as hass
 
 import irisone_bus
 import jpeg_check
+import message_gate
 import notification_policy as policy
 
 # Characters permitted in an MQTT-supplied value before it may touch a path or a
@@ -959,6 +960,15 @@ class FrigateNotification(hass.Hass):
             in_home, _ = irisone_bus.presence_for_target(domain, config["notify"], current_time)
             _, gate_reason = policy.should_notify(policy.URGENT, in_home)
             self._report_gate(camera, config["notify"], gate_reason)
+            # At night, or when this person is out, somebody by the house matters more than a
+            # quiet phone: then only the time between two messages from one camera holds.
+            try:
+                watch = in_home is False or policy.in_quiet_hours(self.get_now().hour)
+            except Exception:
+                watch = True  # the hour can't be read: let it through
+            if not message_gate.passes(self, message_gate.CAMERA, camera, label, config["notify"],
+                                       f"{title} {timestamp}", watch=watch):
+                continue
             self.call_service(f"notify/{config['notify']}", title=title, message=message, data=notification_data)
             self.msg_cooldown[f"{config['notify']}/{camera}"] = current_time
             with self.notification_lock:
