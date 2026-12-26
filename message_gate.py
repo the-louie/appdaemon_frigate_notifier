@@ -11,23 +11,32 @@ Four kinds of message:
           leave GAP_S between two different messages, and there is a ceiling for the house.
   CAMERA  a person was seen. Sent, with CAMERA_GAP_S per camera and a ceiling of its own, so
           that a busy evening in the garden can't use up the room for an open door. At night
-          and when nobody is home (`watch`) only the gap holds.
+          and when the person is out (`watch`) only the gap holds.
   DAILY   everything else. Kept for the daily message.
 
-What is held is always kept for the daily message, never dropped. The one exception is the
-same cause again within `repeat_s`, for the apps that have no such limit of their own: the
-phone has had that message already.
+What is held is kept for the daily message, never dropped. The one exception is the same cause
+again within `repeat_s`, for the apps that have no such limit of their own: the phone has had it.
 
-**A fault here means send.** A file that can't be read, a full disk, a clock that jumps: the
-phone gets one message too many, never one too few.
+Holding is only allowed when somebody will deliver it. The daily app signs in for its phones
+every ten minutes (`sign_in`). A phone it has not signed in for gets every NOW, and when the app
+has been away for AWAY_S its phones get every DAILY too.
 
-No AppDaemon imports, and the time is always passed in, so every rule can be tested.
+A message counts as sent only when Home Assistant took it (`deliver` takes it back otherwise),
+so an outage uses up nothing.
+
+**A fault here means send.** A file that can't be read, a full disk, a stuck lock, a clock that
+jumps: the phone gets one message too many, never one too few.
+
+No AppDaemon imports, and every rule takes the time as an argument, so it can be tested.
 """
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
+import re
+import stat
 import time
 
 ALARM, NOW, CAMERA, DAILY = "alarm", "now", "camera", "daily"
@@ -41,8 +50,10 @@ GAP_S = 60
 CAMERA_GAP_S = 600
 # kind: (at most in one hour, at most in 24 hours), per phone
 CEILING = {NOW: (6, 20), CAMERA: (4, 15)}
-MAX_KEPT = 300  # different causes, not messages: a repeat only adds to the count
-MAX_TEXT = 500
+AWAY_S = 2 * HOUR
+MAX_KEPT = 300  # different messages, a repeat only adds to the count; NOW may use twice that
+MAX_TEXT = 1000
+LOCK_WAIT_S = 1.0
 
 SENT = "sent"
 TOLD = "not sent: already told about this"
@@ -50,22 +61,26 @@ KEPT_DAILY = "kept: belongs in the daily message"
 KEPT_GAP = "kept: too soon after the last one"
 KEPT_HOUR = "kept: ceiling for the hour"
 KEPT_DAY = "kept: ceiling for the day"
+NO_DAILY = "sent: nobody delivers a daily message to this phone"
 FAULT = "sent: the gate did not work"
+
+# What deliver() answers
+OUT_SENT, OUT_KEPT, OUT_TOLD, OUT_FAILED = "sent", "kept", "told", "failed"
 
 
 def empty():
-    return {"sent": [], "kept": {}, "overflow": 0}
+    return {"sent": [], "kept": {}, "overflow": {}, "phones": {}}
 
 
 def _whole(state):
     """Every row as this file writes it. One damaged row would otherwise stop the pacing for good."""
     number = (int, float)
-    return (isinstance(state["overflow"], int)
-            and all(isinstance(s["t"], number) and isinstance(s["kind"], str) and isinstance(s["source"], str)
-                    and isinstance(s["target"], str) and isinstance(s["cause"], str) for s in state["sent"])
-            and all(isinstance(r["n"], int) and isinstance(r["last"], number) and isinstance(r["text"], str)
-                    and isinstance(r["target"], str) and isinstance(r["source"], str) and isinstance(r["cause"], str)
-                    for r in state["kept"].values()))
+
+    def ok(row, texts, numbers):
+        return all(isinstance(row[k], str) for k in texts) and all(isinstance(row[k], number) for k in numbers)
+    return (all(ok(s, ("kind", "source", "target", "cause"), ("t", "watch")) for s in state["sent"])
+            and all(ok(r, ("kind", "source", "target", "cause", "text"), ("n", "last")) for r in state["kept"].values())
+            and all(isinstance(n, number) for d in ("overflow", "phones") for n in state[d].values()))
 
 
 def _clean(state, now):
@@ -73,82 +88,116 @@ def _clean(state, now):
     state["sent"] = [s for s in state["sent"] if 0 <= now - s["t"] < DAY]
 
 
+def _has_daily(state, target, now):
+    return abs(now - state["phones"].get(target, float("-inf"))) < AWAY_S
+
+
 def decide(state, kind, source, target, now, watch=False, cause=None, repeat_s=0):
     """(send, reason) for one message to one phone. Changes nothing.
 
-    `watch`: it is night, or nobody is home. Then somebody by the house matters more than a
+    `watch`: it is night, or this person is out. Then somebody by the house matters more than a
     quiet phone, and only the gap holds, not the ceilings.
     """
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {KINDS}, got {kind!r}")
     if kind == ALARM:
         return True, SENT
-    if kind == DAILY:
-        return False, KEPT_DAILY
     mine = [s for s in state["sent"] if s["kind"] == kind and s["target"] == target and 0 <= now - s["t"] < DAY]
     if any(s["source"] == source and s["cause"] == cause and now - s["t"] < repeat_s for s in mine):
         return False, TOLD
+    if kind != CAMERA and not _has_daily(state, target, now):
+        return True, NO_DAILY
+    if kind == DAILY:
+        return False, KEPT_DAILY
     gap = CAMERA_GAP_S if kind == CAMERA else GAP_S
     if any(s["source"] == source and now - s["t"] < gap for s in mine):
         return False, KEPT_GAP
     if watch:
         return True, SENT
+    counted = [s for s in mine if not s["watch"]]
     per_hour, per_day = CEILING[kind]
-    if sum(now - s["t"] < HOUR for s in mine) >= per_hour:
+    if sum(now - s["t"] < HOUR for s in counted) >= per_hour:
         return False, KEPT_HOUR
-    if len(mine) >= per_day:
+    if len(counted) >= per_day:
         return False, KEPT_DAY
     return True, SENT
 
 
-def keep(state, source, cause, target, text, now):
-    """Put one message in the daily list. The same cause again raises its count."""
-    key = f"{target}|{source}|{cause}"
+def without_numbers(text):
+    """'... changes to 2500W at 03:00' and the next one like it are the same message."""
+    return re.sub(r"[\d.:,%-]+", "#", str(text)).strip()
+
+
+def keep(state, source, cause, target, text, now, kind=DAILY):
+    """Put one message in the daily list. The same again, but for the numbers, raises its count."""
+    text, cause = str(text), str(cause)
+    same = hashlib.sha256(without_numbers(text).encode("utf-8", "replace")).hexdigest()[:12]
+    key = f"{target}|{source}|{cause[:80]}|{same}"
     row = state["kept"].get(key)
     if row is None:
-        if len(state["kept"]) >= MAX_KEPT:
-            state["overflow"] += 1  # the daily message says how many it can't name
+        if len(state["kept"]) >= MAX_KEPT * (2 if kind == NOW else 1):
+            state["overflow"][target] = state["overflow"].get(target, 0) + 1  # the daily message says how many
             return
-        row = state["kept"][key] = {"target": target, "source": source, "cause": cause, "n": 0, "first": now}
-    row.update(n=row["n"] + 1, last=now, text=str(text)[:MAX_TEXT])
+        row = state["kept"][key] = {"target": target, "source": source, "cause": cause, "kind": kind, "n": 0, "first": now}
+    row.update(n=row["n"] + 1, last=now, text=text if len(text) <= MAX_TEXT else text[:MAX_TEXT] + " …")
+
+
+def _lock(lock, wait):
+    end = time.monotonic() + wait
+    while True:
+        try:
+            return fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                raise TimeoutError(f"the lock was taken for {wait} s") from None
+            time.sleep(0.02)
 
 
 @contextlib.contextmanager
-def opened(path):
-    """The state, alone with it: read, handed out, written back whole or not at all."""
+def opened(path, wait=LOCK_WAIT_S):
+    """The state, alone with it: read, handed out, and when it changed written back whole or not at all."""
     with open(path + ".lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        _lock(lock, wait)
+        before = None
         try:
-            with open(path) as f:
-                state = json.load(f)
+            if not stat.S_ISREG(os.stat(path).st_mode):
+                raise OSError(f"{path} is not a file")
+            with open(path, encoding="utf-8") as f:
+                before = f.read()
+            state = json.loads(before)
             if not _whole(state):
                 raise ValueError("wrong shape")
         except FileNotFoundError:
             state = empty()
-        except (ValueError, KeyError, TypeError, AttributeError):
-            os.replace(path, path + ".broken")  # kept for a look, and the next message starts afresh
-            state = empty()
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            aside = f"{path}.broken-{time.time_ns()}"
+            os.replace(path, aside)  # the next message starts afresh, and the daily app says so
+            state = {**empty(), "damaged": aside}
         yield state
-        with open(path + ".new", "w") as f:
-            json.dump(state, f, ensure_ascii=False)
-        os.replace(path + ".new", path)
+        after = json.dumps(state, ensure_ascii=False)
+        if after != before:
+            with open(path + ".new", "w", encoding="utf-8") as f:
+                f.write(after)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(path + ".new", path)
 
 
-def ask(kind, source, cause, target, text, now, watch=False, repeat_s=0, path=PATH):
+def ask(kind, source, cause, target, text, now, watch=False, repeat_s=0, path=None, wait=LOCK_WAIT_S):
     """(send, reason). Remembers the answer. Never raises for anything but a wrong `kind`."""
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {KINDS}, got {kind!r}")
     if kind == ALARM:
         return True, SENT
     try:
-        with opened(path) as state:
+        with opened(path or PATH, wait) as state:
             _clean(state, now)
             send, reason = decide(state, kind, source, target, now, watch, str(cause), repeat_s)
             if send:
-                state["sent"].append({"t": now, "kind": kind, "source": source,
-                                      "cause": str(cause), "target": target})
+                state["sent"].append({"t": now, "kind": kind, "source": source, "cause": str(cause),
+                                      "target": target, "watch": bool(watch)})
             elif reason != TOLD:
-                keep(state, source, cause, target, text, now)
+                keep(state, source, cause, target, text, now, kind)
         return send, reason
     except Exception as e:
         return True, f"{FAULT} ({type(e).__name__}: {e})"
@@ -162,39 +211,84 @@ def was_told(result):
     return result.get("success") is not False or result.get("ad_status") == "TIMEOUT"
 
 
-def passes(app, kind, source, cause, target, text, watch=False, repeat_s=0, path=None):
-    """The one line an app needs: may this message go now? Says in the app's log why not."""
+def deliver(app, kind, source, cause, target, text, call, watch=False, repeat_s=0, wait=LOCK_WAIT_S):
+    """Ask, and when the answer is yes make the `call`. Returns (outcome, what the call answered).
+
+    OUT_SENT    Home Assistant took it
+    OUT_KEPT    it stands in the daily message
+    OUT_TOLD    the phone has had this within repeat_s
+    OUT_FAILED  the call was made and Home Assistant did not take it: nothing is counted
+
+    An error in `call` goes on to the app, as without the gate, and nothing is counted then either.
+    """
     try:
-        send, reason = ask(kind, source, cause, target, text, time.time(), watch, repeat_s, path or PATH)
-        if not send or reason != SENT:
-            app.log(f"[GATE] {source}/{cause} to {target}: {reason}", level="INFO" if not send else "WARNING")
-        return send
+        send, reason = ask(kind, source, cause, target, text, time.time(), watch, repeat_s, wait=wait)
+        if reason != SENT:
+            app.log(f"[GATE] {source}/{cause} to {target}: {reason}. {text}",
+                    level="WARNING" if reason.startswith(FAULT) else "INFO")
     except Exception:
-        return True
-
-
-def not_told(source, cause, target, path=None):
-    """The message never got through: the next one about it is not a repeat."""
+        send, reason = True, FAULT
+    if not send:
+        return (OUT_TOLD if reason == TOLD else OUT_KEPT), None
     try:
-        with opened(path or PATH) as state:
+        answer = call()
+    except Exception:
+        _settle(kind, source, cause, target, False, wait)
+        raise
+    ok = was_told(answer) or hasattr(answer, "__await__")  # an async app gets its answer later
+    _settle(kind, source, cause, target, ok, wait)
+    return (OUT_SENT if ok else OUT_FAILED), answer
+
+
+def _settle(kind, source, cause, target, ok, wait):
+    """After the call. It failed: take it back. It went: it need not stand in the daily message."""
+    if kind == ALARM:
+        return
+    try:
+        with opened(PATH, wait) as state:
+            mine = (source, str(cause), target)
+            if ok:
+                for key in [k for k, r in state["kept"].items()
+                            if r["kind"] == NOW and (r["source"], r["cause"], r["target"]) == mine]:
+                    del state["kept"][key]
+                return
             for i in range(len(state["sent"]) - 1, -1, -1):
                 s = state["sent"][i]
-                if (s["source"], s["cause"], s["target"]) == (source, str(cause), target):
+                if (s["source"], s["cause"], s["target"]) == mine:
                     del state["sent"][i]
                     return
+    except Exception:
+        return  # at worst it counts as sent, or stands in the daily message as well
+
+
+def over(source, wait=LOCK_WAIT_S):
+    """What `source` told about has ended: the next time is news, not a repeat. The ceilings still count it."""
+    try:
+        with opened(PATH, wait) as state:
+            for s in state["sent"]:
+                if s["source"] == source:
+                    s["cause"] = ""
     except Exception:
         return  # then it is told again when repeat_s has gone
 
 
-def snapshot(target, path=PATH):
-    """What is kept for one phone, as {key: row}, and how many causes had no room."""
-    with opened(path) as state:
-        return {k: dict(r) for k, r in state["kept"].items() if r["target"] == target}, state["overflow"]
+def sign_in(targets, now, path=None):
+    """The daily app delivers to these phones. Returns the name of a damaged file, if one was put aside."""
+    with opened(path or PATH) as state:
+        state["phones"] = dict.fromkeys(targets, now)
+        return state.pop("damaged", None)
 
 
-def told(rows, overflow, path=PATH):
+def snapshot(target, path=None):
+    """What is kept for one phone, as {key: row}, and how many messages had no room."""
+    with opened(path or PATH) as state:
+        return ({k: dict(r) for k, r in state["kept"].items() if r["target"] == target},
+                state["overflow"].get(target, 0))
+
+
+def told(rows, overflow, target, path=None):
     """The phone has these: take them off the list. What came in the meantime stays."""
-    with opened(path) as state:
+    with opened(path or PATH) as state:
         for key, row in rows.items():
             now_kept = state["kept"].get(key)
             if now_kept is None:
@@ -202,4 +296,5 @@ def told(rows, overflow, path=PATH):
             now_kept["n"] -= row["n"]
             if now_kept["n"] <= 0:
                 del state["kept"][key]
-        state["overflow"] = max(0, state["overflow"] - overflow)
+        left = state["overflow"].get(target, 0) - overflow
+        state["overflow"] = {**{t: n for t, n in state["overflow"].items() if t != target}, **({target: left} if left > 0 else {})}

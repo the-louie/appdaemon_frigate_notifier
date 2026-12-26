@@ -966,10 +966,15 @@ class FrigateNotification(hass.Hass):
                 watch = in_home is False or policy.in_quiet_hours(self.get_now().hour)
             except Exception:
                 watch = True  # the hour can't be read: let it through
-            if not message_gate.passes(self, message_gate.CAMERA, camera, label, config["notify"],
-                                       f"{title} {timestamp}", watch=watch):
+            # A recognised person is news of its own beside "somebody is there".
+            outcome, _ = message_gate.deliver(
+                self, message_gate.CAMERA, f"{camera} ({face_detected})" if face_detected else camera, label,
+                config["notify"], f"{title} {timestamp}",
+                lambda t=config["notify"]: self.call_service(
+                    f"notify/{t}", title=title, message=message, data=notification_data),
+                watch=watch)
+            if outcome == message_gate.OUT_KEPT:
                 continue
-            self.call_service(f"notify/{config['notify']}", title=title, message=message, data=notification_data)
             self.msg_cooldown[f"{config['notify']}/{camera}"] = current_time
             with self.notification_lock:
                 entry = self.notified_events.get(event_id)
