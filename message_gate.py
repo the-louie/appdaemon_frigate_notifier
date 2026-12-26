@@ -123,14 +123,16 @@ def decide(state, kind, source, target, now, watch=False, cause=None, repeat_s=0
     return True, SENT
 
 
-def keep(state, source, cause, target, text, now, kind=DAILY):
+def keep(state, source, cause, target, text, now, kind=DAILY, same=None):
     """Put one message in the daily list. False when there was no room for more than a number.
 
     A NOW or CAMERA message is known by its cause: "open 12 min" takes the place of "open 11 min".
-    A DAILY one is known by its whole text, since "Trapphus 1" and "Trapphus 2" are two devices.
+    A DAILY one is known by its whole text, since "Trapphus 1" and "Trapphus 2" are two devices,
+    or by `same` when the sender knows better which messages are one and the same.
     """
     text, cause = str(text), str(cause)
-    same = hashlib.sha256((cause + (text if kind == DAILY else "")).encode("utf-8", "replace")).hexdigest()[:16]
+    known_by = same if same is not None else cause + (text if kind == DAILY else "")
+    same = hashlib.sha256(known_by.encode("utf-8", "replace")).hexdigest()[:16]
     key = f"{target}|{source}|{kind}|{same}"
     row = state["kept"].get(key)
     if row is None:
@@ -183,7 +185,7 @@ def opened(path, wait=LOCK_WAIT_S):
             os.replace(path + ".new", path)
 
 
-def ask(kind, source, cause, target, text, now, watch=False, repeat_s=0, path=None, wait=LOCK_WAIT_S):
+def ask(kind, source, cause, target, text, now, watch=False, repeat_s=0, path=None, wait=LOCK_WAIT_S, same=None):
     """(send, reason). Remembers the answer. Never raises for anything but a wrong `kind`."""
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {KINDS}, got {kind!r}")
@@ -196,7 +198,7 @@ def ask(kind, source, cause, target, text, now, watch=False, repeat_s=0, path=No
             if send:
                 state["sent"].append({"t": now, "kind": kind, "source": source, "cause": str(cause),
                                       "target": target, "watch": bool(watch)})
-            elif reason != TOLD and not keep(state, source, cause, target, text, now, kind):
+            elif reason != TOLD and not keep(state, source, cause, target, text, now, kind, same):
                 reason = KEPT_FULL
         return send, reason
     except Exception as e:
@@ -267,7 +269,7 @@ def over(source, part, wait=LOCK_WAIT_S):
     try:
         with opened(PATH, wait) as state:
             for s in state["sent"]:
-                if s["source"] == source and part in s["cause"].split(", "):
+                if s["source"] == source and f", {part}, " in f", {s['cause']}, ":
                     s["cause"] = ""
     except Exception:
         return  # then it is told again when repeat_s has gone
