@@ -35,7 +35,6 @@ import fcntl
 import hashlib
 import json
 import os
-import re
 import stat
 import time
 
@@ -58,6 +57,7 @@ LOCK_WAIT_S = 1.0
 SENT = "sent"
 TOLD = "not sent: already told about this"
 KEPT_DAILY = "kept: belongs in the daily message"
+KEPT_FULL = "kept: only as a number, the list is full"
 KEPT_GAP = "kept: too soon after the last one"
 KEPT_HOUR = "kept: ceiling for the hour"
 KEPT_DAY = "kept: ceiling for the day"
@@ -123,23 +123,23 @@ def decide(state, kind, source, target, now, watch=False, cause=None, repeat_s=0
     return True, SENT
 
 
-def without_numbers(text):
-    """'... changes to 2500W at 03:00' and the next one like it are the same message."""
-    return re.sub(r"[\d.:,%-]+", "#", str(text)).strip()
-
-
 def keep(state, source, cause, target, text, now, kind=DAILY):
-    """Put one message in the daily list. The same again, but for the numbers, raises its count."""
+    """Put one message in the daily list. False when there was no room for more than a number.
+
+    A NOW or CAMERA message is known by its cause: "open 12 min" takes the place of "open 11 min".
+    A DAILY one is known by its whole text, since "Trapphus 1" and "Trapphus 2" are two devices.
+    """
     text, cause = str(text), str(cause)
-    same = hashlib.sha256(without_numbers(text).encode("utf-8", "replace")).hexdigest()[:12]
-    key = f"{target}|{source}|{cause[:80]}|{same}"
+    same = hashlib.sha256((cause + (text if kind == DAILY else "")).encode("utf-8", "replace")).hexdigest()[:16]
+    key = f"{target}|{source}|{kind}|{same}"
     row = state["kept"].get(key)
     if row is None:
         if len(state["kept"]) >= MAX_KEPT * (2 if kind == NOW else 1):
             state["overflow"][target] = state["overflow"].get(target, 0) + 1  # the daily message says how many
-            return
+            return False
         row = state["kept"][key] = {"target": target, "source": source, "cause": cause, "kind": kind, "n": 0, "first": now}
     row.update(n=row["n"] + 1, last=now, text=text if len(text) <= MAX_TEXT else text[:MAX_TEXT] + " …")
+    return True
 
 
 def _lock(lock, wait):
@@ -196,8 +196,8 @@ def ask(kind, source, cause, target, text, now, watch=False, repeat_s=0, path=No
             if send:
                 state["sent"].append({"t": now, "kind": kind, "source": source, "cause": str(cause),
                                       "target": target, "watch": bool(watch)})
-            elif reason != TOLD:
-                keep(state, source, cause, target, text, now, kind)
+            elif reason != TOLD and not keep(state, source, cause, target, text, now, kind):
+                reason = KEPT_FULL
         return send, reason
     except Exception as e:
         return True, f"{FAULT} ({type(e).__name__}: {e})"
@@ -261,12 +261,13 @@ def _settle(kind, source, cause, target, ok, wait):
         return  # at worst it counts as sent, or stands in the daily message as well
 
 
-def over(source, wait=LOCK_WAIT_S):
-    """What `source` told about has ended: the next time is news, not a repeat. The ceilings still count it."""
+def over(source, part, wait=LOCK_WAIT_S):
+    """`part` of a cause ("Balcony" in "Balcony, Front door") has ended: the next time is news, not a
+    repeat. The ceilings still count it."""
     try:
         with opened(PATH, wait) as state:
             for s in state["sent"]:
-                if s["source"] == source:
+                if s["source"] == source and part in s["cause"].split(", "):
                     s["cause"] = ""
     except Exception:
         return  # then it is told again when repeat_s has gone

@@ -973,7 +973,7 @@ class FrigateNotification(hass.Hass):
                 lambda t=config["notify"]: self.call_service(
                     f"notify/{t}", title=title, message=message, data=notification_data),
                 watch=watch)
-            if outcome == message_gate.OUT_KEPT:
+            if outcome in (message_gate.OUT_KEPT, message_gate.OUT_FAILED):
                 continue
             self.msg_cooldown[f"{config['notify']}/{camera}"] = current_time
             with self.notification_lock:
