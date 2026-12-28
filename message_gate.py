@@ -64,8 +64,8 @@ KEPT_FULL = "kept: only as a number, the list is full"
 KEPT_GAP = "kept: too soon after the last one"
 KEPT_HOUR = "kept: ceiling for the hour"
 KEPT_DAY = "kept: ceiling for the day"
-NO_DAILY = "sent: nobody delivers a daily message to this phone"
-FAULT = "sent: the gate did not work"
+NO_DAILY = "sending: nobody delivers a daily message to this phone"
+FAULT = "sending: the gate did not work"
 
 # What deliver() answers
 OUT_SENT, OUT_KEPT, OUT_TOLD, OUT_FAILED = "sent", "kept", "told", "failed"
