@@ -34,6 +34,7 @@ Configuration:
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 import threading
@@ -132,6 +133,8 @@ LONGEST_BACK = 24 * 3600
 MOST_EVENTS = 100
 # What came by MQTT while AppDaemon was stopping the app may have been lost too.
 STOP_TAKES_S = 5
+# What a job may need to finish when the app is stopped. AppDaemon gives all apps 3 s together.
+JOBS_END_S = 1.5
 
 
 class _Memory:
@@ -139,6 +142,7 @@ class _Memory:
 
     AppDaemon stops every app when Home Assistant goes away, and makes them anew when it is back.
     An alert that waits for exactly that moment would be gone if it lay in the app.
+    When AppDaemon itself is restarted this is gone too: then the app reads what `terminate` saved.
     """
 
     def __init__(self):
@@ -147,6 +151,21 @@ class _Memory:
         self.cooldown = {}  # "phone/camera" -> time
         self.waiting = {}   # (event_id, phone) -> an alert that Home Assistant did not take, see _wait
         self.stopped = None  # when the app was stopped, until Frigate has said what happened since
+
+
+# Of each event, what is saved for the next AppDaemon.
+SAVED = ("face", "first_ts", "recipients", "phones", "retracted")
+
+
+def _number(value) -> float:
+    """The value, when it is a number that can be reckoned with. Raises for text, null and NaN."""
+    if not math.isfinite(value):
+        raise ValueError(f"not a time: {value}")
+    return value
+
+
+def _new_entry() -> Dict[str, Any]:
+    return {"face": None, "first_ts": time.time(), "recipients": [], "phones": {}, "latest": None, "next": None, "busy": False}
 
 
 # app name -> _Memory. The module is loaded again at each start, in the same namespace: keep what is there.
@@ -170,7 +189,9 @@ class FrigateNotification(hass.Hass):
         if not hasattr(policy, "should_notify") or not hasattr(irisone_bus, "presence_for_target"):
             raise RuntimeError(f"stale shared module on the import path: "
                                f"{policy.__file__}, {irisone_bus.__file__}")
-        self.memory = memory = MEMORY.setdefault(self.name, _Memory())
+        self.state_file = self.args.get("state_file") or f"/conf/frigate_notifier_{self.name}.json"
+        saved = self._read_saved()
+        self.memory = memory = MEMORY.setdefault(self.name, saved or _Memory())
         self.msg_cooldown = memory.cooldown
         self.person_configs = []
         self.media_timeout = self.args.get("media_timeout", 15)
@@ -206,16 +227,76 @@ class FrigateNotification(hass.Hass):
         self.run_every(self._cleanup_old_files, now, 24 * 60 * 60)
         self.run_every(self._cleanup_cache, now, 6 * 60 * 60)
         self.run_every(self._cleanup_notified_events, now, 60 * 60)
+        self._forget_saved()  # last: a start that fails leaves it for the next one
 
     def terminate(self) -> None:
         """AppDaemon stops the app. Its thread must end, or it would go on beside the next one's."""
+        self.shutdown_event.set()
+        for _ in range(int(JOBS_END_S / 0.05)):  # an alert on its way is noted as told, or it would come again
+            with self.notification_lock:
+                if not any(entry["busy"] for entry in self.notified_events.values()):
+                    break
+            time.sleep(0.05)
         with self.notification_lock:
             if self.memory.stopped is None:  # else the last start has not caught up yet
                 self.memory.stopped = time.time()
-            self.shutdown_event.set()
             waiting = [f"{event_id} to {phone}" for event_id, phone in self.waiting]
+            # The alerts that are not told yet are not saved: Frigate is asked from the oldest of them.
+            in_use = {event_id for event_id, _ in self.waiting}
+            since = min([self.memory.stopped, *(self._began(entry) for event_id, entry in self.notified_events.items()
+                                                if entry["busy"] or event_id in in_use)])
+            state = json.dumps({"stopped": since, "cooldown": self.msg_cooldown, "events": {
+                event_id: {k: entry[k] for k in SAVED if k in entry} for event_id, entry in self.notified_events.items()}})
         if waiting:
             self.log(f"Stopped with alerts that are not told yet: {', '.join(waiting)}", level="WARNING")
+        try:
+            with open(self.state_file + ".new", "w", encoding="utf-8") as f:
+                f.write(state)
+            os.replace(self.state_file + ".new", self.state_file)
+        except OSError as e:
+            self.log(f"Could not save what has been told ({e}). If AppDaemon itself restarts now, what happens "
+                     f"meanwhile is not told", level="WARNING")
+
+    @staticmethod
+    def _began(entry) -> float:
+        """When the event began. One that was read from Frigate's list is older than the app's note of it."""
+        latest = entry["latest"]
+        return min(entry["first_ts"], latest["timestamp"].timestamp()) if latest else entry["first_ts"]
+
+    def _read_saved(self) -> Optional[_Memory]:
+        """What the last `terminate` saved. None when there is nothing, as after a crash."""
+        try:
+            with open(self.state_file, encoding="utf-8") as f:
+                state = json.load(f)
+            if not os.access(os.path.dirname(self.state_file), os.W_OK):
+                raise OSError("the folder is read-only, so it would be read at every start")
+            memory, now = _Memory(), time.time()
+            memory.stopped = _number(state["stopped"])
+            if memory.stopped > now:
+                self.log("The clock was set back while the app was stopped. What happened before that is not told", level="WARNING")
+                memory.stopped = now
+            memory.cooldown = {key: _number(at) for key, at in state["cooldown"].items()}
+            for event_id, saved in state["events"].items():
+                _number(saved["first_ts"]), saved["recipients"].index
+                for had in saved["phones"].values():
+                    had["face"], had["has"], _number(had["score"]), _number(had["updates"])
+                memory.events[event_id] = {**_new_entry(), **{k: saved[k] for k in SAVED if k in saved}}
+            return memory
+        except FileNotFoundError:
+            return None
+        except Exception as e:
+            self.log(f"Could not read what had been told before the restart ({type(e).__name__}: {e}). "
+                     f"What happened meanwhile is not told", level="ERROR")
+            return None
+
+    def _forget_saved(self) -> None:
+        """An old file must not come back after a crash: what was told since is not in it."""
+        try:
+            os.remove(self.state_file)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            self.log(f"Could not remove {self.state_file} ({e}). After a crash old alerts can come again", level="WARNING")
 
     def _catch_up(self) -> None:
         try:
@@ -260,11 +341,12 @@ class FrigateNotification(hass.Hass):
                      f"{datetime.fromtimestamp(since, tz=self.get_now().tzinfo):%H:%M:%S} ({why}). Nobody was told", level="ERROR")
             return
 
-        if not self._caught_up():
-            return
         told = 0
         # The newest first: it becomes the alert, and the gate keeps the camera's others for the daily message.
-        for event in sorted((e for e in found if isinstance(e, dict)), key=lambda e: e.get("start_time") or 0, reverse=True):
+        events = [e for e in found if isinstance(e, dict) and isinstance(e.get("start_time"), (int, float))]
+        for event in sorted(events, key=lambda e: e["start_time"], reverse=True):
+            if self.shutdown_event.is_set():
+                return  # stopped again: the next start asks for the rest
             try:
                 event_data = self._missed(event, since)
                 entry = self._offer(event_data) if event_data else None
@@ -273,6 +355,8 @@ class FrigateNotification(hass.Hass):
                     self._work(entry)  # here, one after the other: the order decides who is the alert
             except Exception as e:
                 self._log_error("Failed to read an event from Frigate's list", e)
+        if not self._caught_up():
+            return
         self.log(f"Started again after {time.time() - since:.0f} s: {told} event(s) from Frigate in the meantime")
         if len(found) >= MOST_EVENTS:
             self.log(f"Frigate had more than {MOST_EVENTS} events, the oldest are not told", level="WARNING")
@@ -615,8 +699,7 @@ class FrigateNotification(hass.Hass):
         next     the same, until the job has looked at it. An older one is not needed.
         busy     one job at a time works with the event, so two messages can't pass each other.
         """
-        return self.notified_events.setdefault(event_id, {
-            "face": None, "first_ts": time.time(), "recipients": [], "phones": {}, "latest": None, "next": None, "busy": False})
+        return self.notified_events.setdefault(event_id, _new_entry())
 
     def _offer(self, event_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """A message from Frigate. Returns the entry when a job has to be started for it.

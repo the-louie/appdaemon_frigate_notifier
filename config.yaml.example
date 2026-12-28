@@ -141,6 +141,9 @@ frigate_notify:
   # an end-of-image marker, and the body length against Content-Length.
   # media_timeout: 15
 
+  # What each phone has been told, written when AppDaemon stops and removed at the start.
+  # state_file: /conf/frigate_notifier_<app name>.json
+
   # WHEN to notify, per camera. Default `end`, which is exactly today's
   # behaviour, so this is inert until a camera is named.
   #
