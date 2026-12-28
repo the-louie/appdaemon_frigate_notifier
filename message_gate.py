@@ -53,6 +53,9 @@ AWAY_S = 2 * HOUR
 MAX_KEPT = 300  # different messages, a repeat only adds to the count; NOW may use twice that
 MAX_TEXT = 1000
 LOCK_WAIT_S = 1.0
+SKEW_S = 5  # a message that waited for the lock sees newer ones: that is no clock set back
+
+_undone = []  # changes that could not be written, made at the next message; a restart forgets them
 
 SENT = "sent"
 TOLD = "not sent: already told about this"
@@ -85,7 +88,7 @@ def _whole(state):
 
 def _clean(state, now):
     """Forget what is older than a day, and what lies in the future (the clock was set back)."""
-    state["sent"] = [s for s in state["sent"] if 0 <= now - s["t"] < DAY]
+    state["sent"] = [s for s in state["sent"] if -SKEW_S <= now - s["t"] < DAY]
 
 
 def _has_daily(state, target, now):
@@ -102,7 +105,7 @@ def decide(state, kind, source, target, now, watch=False, cause=None, repeat_s=0
         raise ValueError(f"kind must be one of {KINDS}, got {kind!r}")
     if kind == ALARM:
         return True, SENT
-    mine = [s for s in state["sent"] if s["kind"] == kind and s["target"] == target and 0 <= now - s["t"] < DAY]
+    mine = [s for s in state["sent"] if s["kind"] == kind and s["target"] == target and -SKEW_S <= now - s["t"] < DAY]
     if any(s["source"] == source and s["cause"] == cause and now - s["t"] < repeat_s for s in mine):
         return False, TOLD
     if kind != CAMERA and not _has_daily(state, target, now):
@@ -191,8 +194,12 @@ def ask(kind, source, cause, target, text, now, watch=False, repeat_s=0, path=No
         raise ValueError(f"kind must be one of {KINDS}, got {kind!r}")
     if kind == ALARM:
         return True, SENT
+    undone = []
     try:
         with opened(path or PATH, wait) as state:
+            while _undone:  # taken while the file is ours, so that no other thread makes them too
+                undone.append(_undone.pop(0))
+                undone[-1](state)
             _clean(state, now)
             send, reason = decide(state, kind, source, target, now, watch, str(cause), repeat_s)
             if send:
@@ -202,6 +209,7 @@ def ask(kind, source, cause, target, text, now, watch=False, repeat_s=0, path=No
                 reason = KEPT_FULL
         return send, reason
     except Exception as e:
+        _undone[:0] = undone  # not written
         return True, f"{FAULT} ({type(e).__name__}: {e})"
 
 
@@ -223,8 +231,9 @@ def deliver(app, kind, source, cause, target, text, call, watch=False, repeat_s=
 
     An error in `call` goes on to the app, as without the gate, and nothing is counted then either.
     """
+    now = time.time()
     try:
-        send, reason = ask(kind, source, cause, target, text, time.time(), watch, repeat_s, wait=wait)
+        send, reason = ask(kind, source, cause, target, text, now, watch, repeat_s, wait=wait)
         if reason != SENT:
             app.log(f"[GATE] {source}/{cause} to {target}: {reason}. {text}",
                     level="WARNING" if reason.startswith(FAULT) else "INFO")
@@ -235,10 +244,10 @@ def deliver(app, kind, source, cause, target, text, call, watch=False, repeat_s=
     try:
         answer = call()
     except Exception:
-        _settle(kind, source, cause, target, False, wait)
+        _settle(kind, source, cause, target, now, False, wait)
         raise
     ok = was_told(answer) or hasattr(answer, "__await__")  # an async app gets its answer later
-    _settle(kind, source, cause, target, ok, wait)
+    _settle(kind, source, cause, target, now, ok, wait)
     return (OUT_SENT if ok else OUT_FAILED), answer
 
 
@@ -251,37 +260,45 @@ def hold(source, cause, target, text, kind=CAMERA, wait=LOCK_WAIT_S):
         return kept and _has_daily(state, target, now)
 
 
-def _settle(kind, source, cause, target, ok, wait):
-    """After the call. It failed: take it back. It went: it need not stand in the daily message."""
+def _settle(kind, source, cause, target, now, ok, wait):
+    """After the call. It failed: take back what `ask` noted at `now`, if it could note it. It went: it need not stand in the daily message."""
     if kind == ALARM:
         return
+
+    def went(state):
+        for key in [k for k, r in state["kept"].items()
+                    if r["kind"] == NOW and (r["source"], r["cause"], r["target"]) == (source, str(cause), target)]:
+            del state["kept"][key]
+
+    def failed(state):
+        for i, s in enumerate(state["sent"]):
+            if (s["t"], s["source"], s["target"]) == (now, source, target):  # `over` can have changed the cause
+                del state["sent"][i]
+                return
+
     try:
         with opened(PATH, wait) as state:
-            mine = (source, str(cause), target)
-            if ok:
-                for key in [k for k, r in state["kept"].items()
-                            if r["kind"] == NOW and (r["source"], r["cause"], r["target"]) == mine]:
-                    del state["kept"][key]
-                return
-            for i in range(len(state["sent"]) - 1, -1, -1):
-                s = state["sent"][i]
-                if (s["source"], s["cause"], s["target"]) == mine:
-                    del state["sent"][i]
-                    return
+            (went if ok else failed)(state)
     except Exception:
-        return  # at worst it counts as sent, or stands in the daily message as well
+        if not ok:  # or the next look would say "already told"
+            _undone.append(failed)
+        # It went: at worst it stands in the daily message as well.
 
 
 def over(source, part, wait=LOCK_WAIT_S):
     """`part` of a cause ("Balcony" in "Balcony, Front door") has ended: the next time is news, not a
-    repeat. The ceilings still count it."""
+    repeat. What is left ("Front door") has been told. The ceilings still count it."""
+
+    def ended(state):
+        for s in state["sent"]:
+            if s["source"] == source:
+                s["cause"] = f", {s['cause']}, ".replace(f", {part}, ", ", ", 1)[2:-2]
+
     try:
         with opened(PATH, wait) as state:
-            for s in state["sent"]:
-                if s["source"] == source and f", {part}, " in f", {s['cause']}, ":
-                    s["cause"] = ""
+            ended(state)
     except Exception:
-        return  # then it is told again when repeat_s has gone
+        _undone.append(ended)
 
 
 def sign_in(targets, now, path=None):
