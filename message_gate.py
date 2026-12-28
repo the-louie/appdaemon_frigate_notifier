@@ -301,6 +301,21 @@ def over(source, part, wait=LOCK_WAIT_S):
         _undone.append(ended)
 
 
+def passed(source, causes, wait=LOCK_WAIT_S):
+    """What was held back about these causes is no longer so: the daily message need not tell it."""
+
+    def drop(state):
+        for key in [k for k, r in state["kept"].items()
+                    if r["kind"] == NOW and r["source"] == source and r["cause"] in causes]:
+            del state["kept"][key]
+
+    try:
+        with opened(PATH, wait) as state:
+            drop(state)
+    except Exception:
+        _undone.append(drop)
+
+
 def sign_in(targets, now, path=None):
     """The daily app delivers to these phones. Returns the name of a damaged file, if one was put aside."""
     with opened(path or PATH) as state:
