@@ -18,6 +18,7 @@ A sophisticated AppDaemon application that listens to Frigate MQTT events and se
 - **Type Safety**: Full type hints for better code maintainability
 - **Async Processing**: Non-blocking event processing with thread pools
 - **Retry Logic**: Automatic retry for failed downloads
+- **No lost alerts**: An alert that Home Assistant does not take is tried again after 20, 60, 180 and 600 seconds, then it goes in the daily message. AppDaemon stops its apps while Home Assistant is away, so at the next start the app asks Frigate what happened in the meantime
 - **File Cleanup**: Automatic cleanup of old video files
 
 - **Memory Management**: Efficient memory usage with structured data

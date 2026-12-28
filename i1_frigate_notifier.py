@@ -33,14 +33,14 @@ Configuration:
 
 import hashlib
 import json
+import math
 import re
 import sys
 import threading
 import time
 import urllib.request
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -122,11 +122,41 @@ class MediaInvalid(Exception):
         self.reason = reason
 
 
+# Seconds after the first failure. The last one ends it: then the alert goes to the daily message.
+RETRY_AFTER = (20, 60, 180, 600)
+# After the apps have been started again, because Home Assistant came back.
+RETRY_AFTER_START = 5
+# Asking Frigate what happened while the app was stopped: when, how far back, how many events.
+ASK_AFTER = (0, 20, 60)
+LONGEST_BACK = 24 * 3600
+MOST_EVENTS = 100
+# What came by MQTT while AppDaemon was stopping the app may have been lost too.
+STOP_TAKES_S = 5
+
+
+class _Memory:
+    """What has to outlive the app object.
+
+    AppDaemon stops every app when Home Assistant goes away, and makes them anew when it is back.
+    An alert that waits for exactly that moment would be gone if it lay in the app.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.events = {}    # event_id -> see FrigateNotification._entry
+        self.cooldown = {}  # "phone/camera" -> time
+        self.waiting = {}   # (event_id, phone) -> an alert that Home Assistant did not take, see _wait
+        self.stopped = None  # when the app was stopped, until Frigate has said what happened since
+
+
+# app name -> _Memory. The module is loaded again at each start, in the same namespace: keep what is there.
+MEMORY = globals().get("MEMORY", {})
+
+
 class FrigateNotification(hass.Hass):
     """AppDaemon app for sending Frigate motion notifications."""
 
     # Constants
-    MAX_QUEUE_SIZE = 1000
     MAX_CACHE_SIZE = 1000
     MAX_NOTIFIED_EVENTS = 1000
     # MIN_FILE_SIZE_BYTES is gone. A size threshold cannot tell a small valid
@@ -140,37 +170,134 @@ class FrigateNotification(hass.Hass):
         if not hasattr(policy, "should_notify") or not hasattr(irisone_bus, "presence_for_target"):
             raise RuntimeError(f"stale shared module on the import path: "
                                f"{policy.__file__}, {irisone_bus.__file__}")
-        self.msg_cooldown = {}
+        self.memory = memory = MEMORY.setdefault(self.name, _Memory())
+        self.msg_cooldown = memory.cooldown
         self.person_configs = []
         self.media_timeout = self.args.get("media_timeout", 15)
-        self.event_queue = deque(maxlen=self.MAX_QUEUE_SIZE)
-        self.queue_lock = threading.Lock()
         self.processing_thread = None
         self.shutdown_event = threading.Event()
         self.executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="FrigateNotifier")
         self.file_cache = {}
         self.cache_lock = threading.Lock()
 
-        # Duplicate notification prevention
-        # event_id -> what was last sent for it. Was a set; it has to remember
-        # more than 'seen' now, because a notification can be improved in place.
-        self.notified_events = {}
-        self.notification_lock = threading.Lock()
+        # What each phone has had of each event, see _entry.
+        self.notified_events = memory.events
+        self.notification_lock = memory.lock
+        self.waiting = memory.waiting
 
         self._load_config()
         self._setup_mqtt()
+
+        # Home Assistant is back, if this start is because it was away.
+        with self.notification_lock:
+            for row in self.waiting.values():
+                row["due"] = min(row["due"], time.monotonic() + RETRY_AFTER_START)
 
         # Start processing thread
         self.processing_thread = threading.Thread(
             target=self._event_processing_worker, name="EventProcessor", daemon=True
         )
         self.processing_thread.start()
+        if memory.stopped is not None:
+            self.executor.submit(self._catch_up)
 
         # Schedule periodic tasks
         now = self.get_now()
         self.run_every(self._cleanup_old_files, now, 24 * 60 * 60)
         self.run_every(self._cleanup_cache, now, 6 * 60 * 60)
         self.run_every(self._cleanup_notified_events, now, 60 * 60)
+
+    def terminate(self) -> None:
+        """AppDaemon stops the app. Its thread must end, or it would go on beside the next one's."""
+        with self.notification_lock:
+            if self.memory.stopped is None:  # else the last start has not caught up yet
+                self.memory.stopped = time.time()
+            self.shutdown_event.set()
+            waiting = [f"{event_id} to {phone}" for event_id, phone in self.waiting]
+        if waiting:
+            self.log(f"Stopped with alerts that are not told yet: {', '.join(waiting)}", level="WARNING")
+
+    def _catch_up(self) -> None:
+        try:
+            self._ask_what_was_missed()
+        except Exception as e:
+            self._log_error("Failed to catch up with Frigate", e)
+
+    def _caught_up(self) -> bool:
+        """The time of the stop is used up. Not when the app was stopped again: the next start needs it."""
+        with self.notification_lock:
+            if self.shutdown_event.is_set():
+                return False
+            self.memory.stopped = None
+            return True
+
+    def _ask_what_was_missed(self) -> None:
+        """Tell what Frigate saw while the app was stopped. MQTT does not repeat it."""
+        stopped = self.memory.stopped
+        if stopped is None:
+            return
+        since = max(stopped, time.time() - LONGEST_BACK)
+        if since > stopped:
+            self.log(f"Stopped for more than {LONGEST_BACK // 3600} h, what came before that is not told", level="WARNING")
+        # An event that had begun already may have ended in the meantime.
+        url = f"{self.frigate_url}?after={since - 3600:.0f}&limit={MOST_EVENTS}&include_thumbnails=0"
+        why = None
+        for wait in ASK_AFTER:
+            if self.shutdown_event.wait(wait):
+                return  # stopped again: the next start asks, from the same time
+            try:
+                with urllib.request.urlopen(url, timeout=self.connection_timeout) as response:
+                    found = json.load(response)
+                if not isinstance(found, list):
+                    raise ValueError("not a list")
+                break
+            except Exception as e:
+                why = f"{type(e).__name__}: {e}"
+        else:
+            if not self._caught_up():
+                return
+            self.log(f"Frigate did not say what happened while the app was stopped, since "
+                     f"{datetime.fromtimestamp(since, tz=self.get_now().tzinfo):%H:%M:%S} ({why}). Nobody was told", level="ERROR")
+            return
+
+        if not self._caught_up():
+            return
+        told = 0
+        # The newest first: it becomes the alert, and the gate keeps the camera's others for the daily message.
+        for event in sorted((e for e in found if isinstance(e, dict)), key=lambda e: e.get("start_time") or 0, reverse=True):
+            try:
+                event_data = self._missed(event, since)
+                entry = self._offer(event_data) if event_data else None
+                if entry is not None:
+                    told += 1
+                    self._work(entry)  # here, one after the other: the order decides who is the alert
+            except Exception as e:
+                self._log_error("Failed to read an event from Frigate's list", e)
+        self.log(f"Started again after {time.time() - since:.0f} s: {told} event(s) from Frigate in the meantime")
+        if len(found) >= MOST_EVENTS:
+            self.log(f"Frigate had more than {MOST_EVENTS} events, the oldest are not told", level="WARNING")
+
+    def _missed(self, event: Dict[str, Any], since: float) -> Optional[Dict[str, Any]]:
+        """An event from Frigate's list as from MQTT, or None when it needs no alert now."""
+        data = event.get("data") or {}
+        name = event.get("sub_label")
+        event_data = self._extract_event_data({
+            "type": "end" if event.get("end_time") else "update",
+            "after": {**event, "entered_zones": event.get("zones") or [],
+                      "top_score": data.get("top_score") or event.get("top_score") or 0.0,
+                      "sub_label": [name, data.get("sub_label_score") or 0] if name else None}})
+        if not event_data or event_data["false_positive"]:
+            return None
+        # What the app knew before the stop is in `notified_events`, and is not news. A person can have
+        # come before the stop and walked into the zone after it, so the beginning decides nothing.
+        if event.get("end_time") and event["end_time"] < since - STOP_TAKES_S:
+            return None
+        if (not self._event_type_wanted(event_data) or not self._zones_satisfied(event_data)
+                or not self._has_potential_recipients(event_data)):
+            return None
+        event_data["timestamp"] = datetime.fromtimestamp(event["start_time"], tz=self.get_now().tzinfo)
+        event_data["missed"] = True
+        return event_data
 
     def _load_config(self) -> None:
         """Load and validate configuration parameters."""
@@ -322,24 +449,14 @@ class FrigateNotification(hass.Hass):
             raise
 
     def _event_processing_worker(self) -> None:
-        """Background worker thread for processing queued events."""
+        """Looks for alerts to try again, until the app is stopped."""
         while not self.shutdown_event.is_set():
             try:
-                with self.queue_lock:
-                    if self.event_queue:
-                        event_data = self.event_queue.popleft()
-                    else:
-                        event_data = None
-
-                if event_data:
-                    try:
-                        self.executor.submit(self._download_and_notify, event_data)
-                    except Exception as e:
-                        self._log_error("Failed to process event", e)
-                else:
-                    time.sleep(0.1)
+                for entry in self._due():
+                    self._start(entry)
             except Exception as e:
                 self._log_error("Event processing worker error", e)
+            time.sleep(0.1)
 
     def _handle_mqtt_message(self, event_name: str, data: Dict[str, Any], kwargs: Dict[str, Any]) -> None:
         """Handle incoming MQTT messages from Frigate."""
@@ -373,14 +490,9 @@ class FrigateNotification(hass.Hass):
                     or not self._zones_satisfied(event_data)
                     or not self._has_potential_recipients(event_data)):
                 return
-
-            # Queue event for processing
-            with self.queue_lock:
-                if len(self.event_queue) < self.MAX_QUEUE_SIZE:
-                    self.event_queue.append(event_data)
-                else:
-                    event_id = event_data["event_id"]
-                    self.log(f"Event queue full, dropping event {event_id.split('-')[-1] if '-' in event_id else event_id}")
+            entry = self._offer(event_data)
+            if entry is not None:
+                self._start(entry)
 
         except Exception as e:
             self._log_error("Failed to process MQTT message", e)
@@ -475,7 +587,8 @@ class FrigateNotification(hass.Hass):
                 "label": label,
                 "entered_zones": entered_zones,
                 "event_type": payload.get("type", ""),
-                "timestamp": self.get_now(),
+                # AppDaemon answers None when it is stopping the app.
+                "timestamp": self.get_now() or datetime.now(timezone.utc).astimezone(),
                 "face_detected": face_detected,
                 "face_confidence": face_confidence,
                 "top_score": event_data.get("top_score", 0.0),
@@ -493,14 +606,81 @@ class FrigateNotification(hass.Hass):
             self._log_error("Failed to extract event data", e)
             return None
 
-    def _download_and_notify(self, event_data: Dict[str, Any]) -> None:
-        """Download media and send notifications for a Frigate event."""
+    def _entry(self, event_id: str) -> Dict[str, Any]:
+        """What is known of an event. The caller holds the lock.
+
+        phones   phone -> what it has had: `face`, `score`, `updates`, and `has`, False when it stands
+                 in the daily message. A phone that is not there has had nothing.
+        latest   the newest message from Frigate, which a new try uses.
+        next     the same, until the job has looked at it. An older one is not needed.
+        busy     one job at a time works with the event, so two messages can't pass each other.
+        """
+        return self.notified_events.setdefault(event_id, {
+            "face": None, "first_ts": time.time(), "recipients": [], "phones": {}, "latest": None, "next": None, "busy": False})
+
+    def _offer(self, event_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """A message from Frigate. Returns the entry when a job has to be started for it.
+
+        Frigate sends updates several times a second. Those with nothing new for anyone end here,
+        before a picture is fetched, and while a job runs only the newest is kept.
+        """
+        with self.notification_lock:
+            entry = self._entry(event_data["event_id"])
+            entry["face"] = event_data.get("face_detected") or entry["face"]
+            # A later message without the name must not turn "Anna" back into "person".
+            event_data = {**event_data, "face_detected": entry["face"]}
+            entry["latest"] = event_data
+            if not any(self._news(config, event_data, entry) for config in self.person_configs):
+                return None
+            entry["next"] = event_data
+            if entry["busy"]:
+                return None
+            entry["busy"] = True
+            return entry
+
+    def _news(self, config, event_data, entry) -> Optional[str]:
+        """`"new"`, `"name"`, `"picture"` or None: what the message is to this phone. The caller holds the lock."""
+        phone = config["notify"]
+        if (entry.get("retracted") or (event_data["event_id"], phone) in self.waiting
+                or not self._should_notify_user(config, event_data, math.inf)):
+            return None  # one that waits is tried at its time, with the newest message
+        had = entry["phones"].get(phone)
+        verdict = self._notification_verdict(had, event_data)
+        if verdict != "update":
+            return verdict
+        if event_data.get("face_detected") != had["face"]:
+            return "name"
+        # Only the phone that shows the event can get a better one, and not in the pause after an alert.
+        return "picture" if had["has"] and self._should_notify_user(config, event_data, time.time()) else None
+
+    def _start(self, entry) -> None:
         try:
-            # Try to download snapshot image
-            media_path, _rung = self._fetch_event_image(event_data)
-            self._send_notifications(event_data, media_path, "image" if media_path else None)
-        except Exception as e:
-            self._log_error(f"Failed to download and notify for event {event_data['event_id']}", e)
+            self.executor.submit(self._work, entry)
+        except Exception as e:  # no thread to be had: free, so that the next message starts it
+            with self.notification_lock:
+                entry["busy"] = False
+            self._log_error("Failed to start the job for an event", e)
+
+    def _work(self, entry) -> None:
+        """Everything there is to do for one event, until there is nothing more. `busy` is ours."""
+        while True:
+            with self.notification_lock:
+                event_data, entry["next"] = entry.get("next"), None
+                false_alarm = entry.pop("false_alarm", None)
+                rows = [] if event_data or false_alarm else self._rows_due(entry)
+                if not (event_data or false_alarm or rows):
+                    entry["busy"] = False
+                    return
+            try:
+                if false_alarm:
+                    self._retract(entry, false_alarm)
+                if event_data and not entry.get("retracted"):
+                    media_path, _rung = self._fetch_event_image(event_data)
+                    self._send_notifications(event_data, media_path, "image" if media_path else None)
+                for (_, phone), row in rows:
+                    self._try_again(phone, row, entry)
+            except Exception as e:
+                self._log_error("Failed to tell about an event", e)
 
     def _should_notify_user(self, config: Dict[str, Any], event_data: Dict[str, Any], current_time: float) -> bool:
         """Check if a user should receive a notification for this event."""
@@ -518,14 +698,15 @@ class FrigateNotification(hass.Hass):
                 return False
 
         # Check cooldown period
-        return current_time - self.msg_cooldown.get(f"{config['notify']}/{camera}", 0) >= config["cooldown"]
+        since_last = current_time - self.msg_cooldown.get(f"{config['notify']}/{camera}", 0)
+        return since_last < 0 or since_last >= config["cooldown"]  # below 0: the clock was set back
 
     def _has_potential_recipients(self, event_data: Dict[str, Any]) -> bool:
         """Check if any user would receive notifications for this event."""
         if not self.person_configs:
             return False
-        current_time = time.time()
-        return any(self._should_notify_user(config, event_data, current_time) for config in self.person_configs)
+        # The pause after an alert is not looked at here: it drops nobody, see _send_notifications.
+        return any(self._should_notify_user(config, event_data, math.inf) for config in self.person_configs)
 
     def _api_root(self) -> str:
         """Frigate's API root, derived from the configured events URL.
@@ -833,15 +1014,28 @@ class FrigateNotification(hass.Hass):
         """
         if not self.retract_false_positives:
             return
-        event_id = event_data["event_id"]
         with self.notification_lock:
-            prior = self.notified_events.get(event_id)
-            if prior is None or prior.get("retracted"):
+            entry = self.notified_events.get(event_data["event_id"])
+            if entry is None:
+                return
+            # Only a job may do it: an alert can be on its way, and would come after the clearing.
+            entry["false_alarm"] = event_data["event_id"]
+            if entry.get("busy"):
+                return
+            entry["busy"] = True
+        self._work(entry)
+
+    def _retract(self, prior, event_id: str) -> None:
+        with self.notification_lock:
+            if prior.get("retracted"):
                 return
             if prior.get("face"):
                 self.log(f"Not retracting {event_id}: face was named "
                          f"({prior['face']})")
                 return
+            for key in [k for k in self.waiting if k[0] == event_id]:
+                del self.waiting[key]
+                self.log(f"The alert about {event_id} that waited for {key[1]} is dropped: Frigate says it was nothing")
             age = time.time() - prior.get("first_ts", 0)
             if age > self.retract_within:
                 self.log(f"Not retracting {event_id}: alert is {age:.0f}s "
@@ -865,28 +1059,55 @@ class FrigateNotification(hass.Hass):
     def _send_notifications(
         self, event_data: Dict[str, Any], media_path: Optional[str], media_type: Optional[str]
     ) -> None:
-        """Send notifications to all eligible recipients."""
-        if not self.person_configs:
-            return
+        """One message from Frigate to every phone it is news to."""
+        started, sent = time.time(), 0
+        for config in self.person_configs:
+            with self.notification_lock:
+                entry = self._entry(event_data["event_id"])
+                news = self._news(config, event_data, entry)
+            if news is None:
+                continue
+            # Minutes come in one go after a stop, so then only the gate paces.
+            if not event_data.get("missed") and not self._should_notify_user(config, event_data, time.time()):
+                self._hold(config, event_data, "too soon after the last alert from this camera")
+                self._had(config, event_data, entry, has=False)
+                continue
+            sent += self._tell(config, event_data, media_path, media_type, entry, better_picture=news == "picture")
+        if sent:
+            self.log(f"Sent {sent} notifications for {event_data['event_id']} in {time.time() - started:.3f}s")
 
-        event_id = event_data["event_id"]
-
-        # First alert, an improvement on it, or nothing worth saying again.
+    def _had(self, config, event_data, entry, has: bool) -> None:
+        """Note what this phone has had of the event. Nothing waits for it any more."""
+        phone = config["notify"]
         with self.notification_lock:
-            prior = self.notified_events.get(event_id)
-            verdict = self._notification_verdict(prior, event_data)
-            if verdict is None:
-                return
-            self.notified_events[event_id] = {
-                "face": event_data.get("face_detected") or (prior or {}).get("face"),
-                "score": max(float(event_data.get("top_score") or 0),
-                             float((prior or {}).get("score") or 0)),
-                "updates": (prior or {}).get("updates", 0) + (1 if prior else 0),
-                "first_ts": (prior or {}).get("first_ts") or time.time(),
-                "recipients": (prior or {}).get("recipients", []),
-            }
+            self.waiting.pop((event_data["event_id"], phone), None)
+            before = entry["phones"].get(phone)
+            entry["phones"][phone] = {
+                "face": event_data.get("face_detected"),
+                "score": max(float(event_data.get("top_score") or 0), before["score"] if before else 0),
+                "updates": before["updates"] + 1 if before else 0,
+                "has": has or bool(before and before["has"])}
+            if has and phone not in entry["recipients"]:
+                entry["recipients"].append(phone)
 
-        notification_start = time.time()
+    def _hold(self, config, event_data, why: str, level: str = "INFO") -> None:
+        """Into the daily message."""
+        camera, face, label = event_data["camera"], event_data.get("face_detected"), event_data["label"]
+        source = f"{camera} ({face})" if face else camera
+        text = f"{source}: {label} {event_data['timestamp'].strftime('%H:%M:%S')}"
+        try:
+            held = message_gate.hold(source, label, config["notify"], text)
+            problem = "nobody delivers a daily message to that phone, or it is full"
+        except Exception as e:
+            held, problem = False, f"the daily message could not be written ({type(e).__name__}: {e})"
+        if held:
+            self.log(f"{text} to {config['name']} is in the daily message: {why}", level=level)
+        else:
+            self.log(f"{text} was not told to {config['name']}: {why}, and {problem}", level="WARNING")
+
+    def _message(self, event_data: Dict[str, Any], media_path: Optional[str], media_type: Optional[str]):
+        """(title, message, data) of the alert."""
+        event_id = event_data["event_id"]
         camera = event_data["camera"]
         label = event_data["label"]
         timestamp = event_data["timestamp"].strftime("%H:%M:%S")
@@ -938,64 +1159,149 @@ class FrigateNotification(hass.Hass):
         title = f"{face_detected} ({label}) @ {camera}" if face_detected else f"{label} @ {camera}"
         message = f"{timestamp} - {zone_str} (ID: {event_id})"
 
-        # Send notifications to eligible users
-        notifications_sent = 0
-        current_time = time.time()
+        return title, message, notification_data
 
-        # URGENT (owner, IQ-25 2026-10-29): every camera alert, including a
-        # recognised face, "only due to the fact that facial recognision doesn't
-        # work well yet" (T-76 revisits). The gate never drops it; it is called so
-        # the class is stated (IQ-12) and counted (IQ-28). A presence read that
-        # fails must not delay or stop a camera alert, so it degrades to unknown.
+    def _tell(self, config, event_data, media_path, media_type, entry, better_picture=False, last=False) -> bool:
+        """One alert to one phone. True when Home Assistant took it.
+
+        Not taken: it waits in `self.waiting` and is tried again. Never raises, so that one phone's
+        trouble can't stop the next one's alert.
+
+        `better_picture`: the phone has this event, and the new message only replaces the picture.
+        It is no news, so it passes the gate, makes no sound, and is not tried again.
+        `last`: too old for an alert now. It goes in the daily message, which needs no Home Assistant.
+        """
+        event_id, camera, label = event_data["event_id"], event_data["camera"], event_data["label"]
+        phone, face = config["notify"], event_data.get("face_detected")
+        answer = None
+        try:
+            title, message, data = self._message(event_data, media_path, media_type)
+            with self.notification_lock:
+                again = (event_id, phone) in self.waiting
+            # A failed call can have reached the phone all the same. Then this one replaces it in silence.
+            if better_picture or again:
+                data["alert_once"] = True
+
+            in_home = self._in_home(phone)
+            # URGENT (owner, IQ-25 2026-10-29): every camera alert, including a recognised face, "only
+            # due to the fact that facial recognision doesn't work well yet" (T-76 revisits). The policy
+            # never drops it; it is called so the class is stated (IQ-12) and counted (IQ-28).
+            _, reason = policy.should_notify(policy.URGENT, in_home)
+            self._report_gate(camera, phone, reason)
+            if better_picture:
+                answer = self.call_service(f"notify/{phone}", title=title, message=message, data=data)
+                outcome = message_gate.OUT_SENT if message_gate.was_told(answer) else message_gate.OUT_FAILED
+            else:
+                # A recognised person is news of its own beside "somebody is there".
+                outcome, answer = message_gate.deliver(
+                    self, message_gate.DAILY if last else message_gate.CAMERA,
+                    f"{camera} ({face})" if face else camera, label,
+                    phone, f"{title} {event_data['timestamp'].strftime('%H:%M:%S')}",
+                    lambda: self.call_service(f"notify/{phone}", title=title, message=message, data=data),
+                    watch=self._watch(in_home))
+            why = "Home Assistant did not take it"
+        except Exception as e:
+            outcome, why = message_gate.OUT_FAILED, f"{type(e).__name__}: {e}"
+
+        if last and outcome in (message_gate.OUT_KEPT, message_gate.OUT_FAILED):
+            kept = outcome == message_gate.OUT_KEPT
+            self.log(f"Alert about {event_id} never reached {config['name']}: "
+                     + ("it is in the daily message" if kept else f"nobody was told ({why})"),
+                     level="WARNING" if kept else "ERROR")
+            self._had(config, event_data, entry, has=False)
+            return False
+        if outcome == message_gate.OUT_FAILED:
+            if better_picture:
+                self.log(f"A better picture of {event_id} did not reach {config['name']}: {why}", level="WARNING")
+                self._had(config, event_data, entry, has=True)
+            else:
+                self._wait(config, event_data, media_path, media_type, entry, why)
+            return False
+
+        self._had(config, event_data, entry, has=outcome != message_gate.OUT_KEPT)
+        if outcome == message_gate.OUT_KEPT:
+            return False
+        if not better_picture:
+            with self.notification_lock:
+                self.msg_cooldown[f"{phone}/{camera}"] = time.time()
+
+        log_parts = [f"Notification sent to {config['name']} - {title} - Event ID: {event_id}"]
+        if isinstance(answer, dict) and answer.get("ad_status") == "TIMEOUT":
+            log_parts.append("Home Assistant did not answer in time")
+            if not better_picture:
+                self._hold(config, event_data, "sent, but Home Assistant did not answer", "WARNING")
+        if media_path:
+            log_parts.append(f"{media_type}: {media_path}")
+        if face:
+            face_part = f"Face: {face}"
+            if face_confidence := event_data.get('face_confidence'):
+                face_part += f" (confidence: {face_confidence:.2f})"
+            log_parts.append(face_part)
+        self.log(" - ".join(log_parts))
+        return True
+
+    def _in_home(self, phone: str):
+        """Is the phone's owner at home? A read that fails must not delay or stop an alert: None."""
         try:
             domain = self.get_state(irisone_bus.DOMAIN)
         except Exception as e:
             self.log(f"[presence] read failed, sending anyway: {e}", level="WARNING")
             domain = None
+        return irisone_bus.presence_for_target(domain, phone, time.time())[0]
 
-        for config in self.person_configs:
-            if not self._should_notify_user(config, event_data, current_time):
-                continue
+    def _watch(self, in_home) -> bool:
+        """At night, or when this person is out, somebody by the house matters more than a quiet
+        phone: then only the time between two messages from one camera holds."""
+        try:
+            return in_home is False or policy.in_quiet_hours(self.get_now().hour)
+        except Exception:
+            return True  # the hour can't be read: let it through
 
-            in_home, _ = irisone_bus.presence_for_target(domain, config["notify"], current_time)
-            _, gate_reason = policy.should_notify(policy.URGENT, in_home)
-            self._report_gate(camera, config["notify"], gate_reason)
-            # At night, or when this person is out, somebody by the house matters more than a
-            # quiet phone: then only the time between two messages from one camera holds.
-            try:
-                watch = in_home is False or policy.in_quiet_hours(self.get_now().hour)
-            except Exception:
-                watch = True  # the hour can't be read: let it through
-            # A recognised person is news of its own beside "somebody is there".
-            outcome, _ = message_gate.deliver(
-                self, message_gate.CAMERA, f"{camera} ({face_detected})" if face_detected else camera, label,
-                config["notify"], f"{title} {timestamp}",
-                lambda t=config["notify"]: self.call_service(
-                    f"notify/{t}", title=title, message=message, data=notification_data),
-                watch=watch)
-            if outcome in (message_gate.OUT_KEPT, message_gate.OUT_FAILED):
-                continue
-            self.msg_cooldown[f"{config['notify']}/{camera}"] = current_time
+    def _wait(self, config, event_data, media_path, media_type, entry, why) -> None:
+        """Home Assistant did not take the alert: try again later, or give up."""
+        key = (event_data["event_id"], config["notify"])
+        now = time.monotonic()
+        with self.notification_lock:
+            first = self.waiting.get(key, {}).get("first", now)
+            due = next((first + s for s in RETRY_AFTER if first + s > now), None)
+            if due is not None:
+                self.waiting[key] = {"first": first, "due": due, "event": event_data, "media": (media_path, media_type)}
+        if due is None:
+            self._tell(config, event_data, media_path, media_type, entry, last=True)
+            return
+        self.log(f"Alert about {key[0]} did not reach {config['name']} ({why}), "
+                 f"trying again in {due - now:.0f} s", level="WARNING")
+
+    def _due(self) -> list:
+        """The events with an alert whose time has come, and that nobody works with. They are busy now."""
+        found = []
+        with self.notification_lock:
+            for (event_id, _), row in self.waiting.items():
+                entry = self._entry(event_id)
+                if row["due"] <= time.monotonic() and not entry["busy"]:
+                    entry["busy"] = True
+                    found.append(entry)
+        return found
+
+    def _rows_due(self, entry) -> list:
+        """This event's alerts whose time has come. The caller holds the lock."""
+        now = time.monotonic()
+        return [(key, dict(row)) for key, row in self.waiting.items()
+                if row["due"] <= now and self.notified_events.get(key[0]) is entry]
+
+    def _try_again(self, phone: str, row: Dict[str, Any], entry) -> None:
+        config = next((c for c in self.person_configs if c["notify"] == phone), None)
+        if config is None:
             with self.notification_lock:
-                entry = self.notified_events.get(event_id)
-                if entry is not None and config["notify"] not in entry["recipients"]:
-                    entry["recipients"].append(config["notify"])
-            notifications_sent += 1
-
-            # Build log message with available info
-            log_parts = [f"Notification sent to {config['name']} - {title} - Event ID: {event_id}"]
-            if media_path:
-                log_parts.append(f"{media_type}: {media_path}")
-            if face_detected:
-                face_part = f"Face: {face_detected}"
-                if face_confidence := event_data.get('face_confidence'):
-                    face_part += f" (confidence: {face_confidence:.2f})"
-                log_parts.append(face_part)
-            self.log(" - ".join(log_parts))
-
-        if notifications_sent > 0:
-            notification_time = time.time() - notification_start
-            self.log(f"Sent {notifications_sent} notifications for {event_id} in {notification_time:.3f}s")
+                self.waiting.pop((row["event"]["event_id"], phone), None)
+            self.log(f"Alert about {row['event']['event_id']} dropped: {phone} is no longer in the settings", level="WARNING")
+            return
+        with self.notification_lock:
+            event_data = entry["latest"] or row["event"]
+        self._tell(config, event_data, *row["media"], entry)
+        with self.notification_lock:
+            if entry["latest"] is not event_data:  # a name can have come during the call
+                entry["next"] = entry["latest"]
 
     def _cleanup_old_files(self, **kwargs) -> None:
         """Clean up old image files to prevent disk space issues."""
@@ -1086,9 +1392,16 @@ class FrigateNotification(hass.Hass):
             cutoff_time = current_time - (max_cooldown * 2)  # Keep 2x max cooldown for safety
 
             with self.notification_lock:
-                if len(self.notified_events) > self.MAX_NOTIFIED_EVENTS:
-                    self.notified_events.clear()
-                    self.log("Cleaned up notified events set to prevent memory leaks")
+                # The oldest only: an event that goes on would be told again if it were forgotten.
+                extra = len(self.notified_events) - self.MAX_NOTIFIED_EVENTS
+                if extra > 0:
+                    by_age = sorted(self.notified_events, key=lambda k: self.notified_events[k].get("first_ts", 0))
+                    in_use = {key[0] for key in self.waiting}
+                    for event_id in by_age[:extra]:
+                        if event_id in in_use or self.notified_events[event_id].get("busy"):
+                            continue
+                        del self.notified_events[event_id]
+                    self.log(f"Forgot the {extra} oldest of the events already told")
 
                 # Clean up cooldown dictionary (must be inside same lock as notifications)
                 keys_to_remove = [key for key, timestamp in self.msg_cooldown.items() if timestamp < cutoff_time]

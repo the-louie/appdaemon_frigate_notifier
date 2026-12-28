@@ -242,6 +242,15 @@ def deliver(app, kind, source, cause, target, text, call, watch=False, repeat_s=
     return (OUT_SENT if ok else OUT_FAILED), answer
 
 
+def hold(source, cause, target, text, kind=CAMERA, wait=LOCK_WAIT_S):
+    """Into the daily message without asking: the app has decided that this is not for now. Can raise.
+    False: nobody will deliver it, or only as a number."""
+    now = time.time()
+    with opened(PATH, wait) as state:
+        kept = keep(state, source, cause, target, text, now, kind)
+        return kept and _has_daily(state, target, now)
+
+
 def _settle(kind, source, cause, target, ok, wait):
     """After the call. It failed: take it back. It went: it need not stand in the daily message."""
     if kind == ALARM:
